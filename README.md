@@ -1,8 +1,12 @@
 # codemode/codemode
 
-> **Status: pre-release (0.x).** This is the first public package of code mode for Laravel. The runner packages and the Laravel packages are not published yet.
-
 The contract of code mode, version 1. `SPEC.md` is the authority; `CHANGES.md` lists each change from version 0.
+
+```bash
+composer require codemode/codemode
+```
+
+Documentation: <https://codemode-laravel.meirdick.com/docs/>
 
 ## The contract in 10 lines
 
@@ -21,7 +25,7 @@ Requires PHP 8.2 or later. No other runtime dependency. Namespace `CodeMode\`, o
 
 ## Write a runner package
 
-1. Require `codemode/codemode: ^0.1`.
+1. Require `codemode/codemode: ^0.1`. The first release of each package is 0.1.0, for contract version 1.
 2. Implement `CodeRunner`. In `run()`:
    - `$inputs = ($inputs ?? new RunInputs)->resolve();` and send both values to the engine (rule 9.3).
    - Pass arguments to the bridge as `Json::decodeArguments($json)`. Send results to the engine as `Json::encode($value)`. `encode()` walks the value without recursion first. A value deeper than 500 levels comes out as a text of 501 levels, so the engine ends the run with `limit` (rule 5.5). PHP 8.2 has no stack guard: `json_encode()` of a value of some 25000 levels crashes the process, also with a small depth argument, so never call it on a bridge value yourself.
@@ -30,7 +34,7 @@ Requires PHP 8.2 or later. No other runtime dependency. Namespace `CodeMode\`, o
    - Catch `ToolCallFailed` from the bridge: the program gets a rejected promise. Let `RunAborted` and every other Throwable leave `run()` (rule 4.8).
    - Return `RunResult::success($json, $inputs, $noValue, $logs, $toolCalls, $durationMs)` or `RunResult::failure(new RunError($type, $message, $line, $column), $inputs, $logs, $toolCalls, $durationMs)`. `RunError` cuts the message to 4096 bytes.
    - Throw `new RunnerUnavailable('<driver>', RunnerFault::Lost, $detail, $toolCalls, $cause)` for a runner fault.
-3. Implement `RunnerFactory::make(array $config): CodeRunner`. Throw `InvalidArgumentException` for a bad value or an unknown key of the block. Implement `Closeable` when the runner keeps a process or a connection.
+3. Implement `RunnerFactory::make(array $config): CodeRunner`. Throw `InvalidArgumentException` for a bad value or an unknown key of the block. Read each boolean key with `BooleanSetting::tryFrom($value)`: it gives `true` for `true`, `1`, `"1"` and `"true"`, `false` for `false`, `0`, `"0"` and `"false"`, and `null` for each other value, which is a bad value (rule 14.6). Laravel's `env()` gives the string `"0"` for a line `X=0`. Implement `Closeable` when the runner keeps a process or a connection.
 4. Declare the driver in `composer.json`: `"extra": {"laravel": {"codemode-runners": {"<name>": "<Factory class>"}}}`.
 5. Use `Profile` for the globals, the absent globals, the members of the built-ins (`BUILTIN_MEMBERS`), the locales, the date patterns and the harness messages. Do not copy the lists. `reference/profile.json` holds the same data for a harness in JavaScript.
 

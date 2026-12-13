@@ -256,7 +256,7 @@ SPEC.md wording:
 
 ### After the open-weight loop on version 1
 
-In the loop of `spikes/open-weight-loop/v1`, gpt-oss-20b ended 22 of its 83 programs with `main();` after `async function main() { ... return x }`. None gave a value: 10 gave no value and 12 failed with `Unhandled rejection: ...`. The hint "Await each tool call or add .catch() to it." came 12 times and fixed 0, because the call that is not awaited is `main()`, not a tool call. A host hint text changes. No runner changes.
+In a test loop with open-weight models on version 1, gpt-oss-20b ended 22 of its 83 programs with `main();` after `async function main() { ... return x }`. None gave a value: 10 gave no value and 12 failed with `Unhandled rejection: ...`. The hint "Await each tool call or add .catch() to it." came 12 times and fixed 0, because the call that is not awaited is `main()`, not a tool call. A host hint text changes. No runner changes.
 
 SPEC.md wording:
 
@@ -351,14 +351,235 @@ The owner decided on 2026-12-12 to replace the seven hand steps of the workerd r
 
 Laravel package (`codemode/laravel`), no contract change:
 
-- New `codemode:install {runner}`. It checks the runner package (it prints the `composer require` line, or in an interactive terminal it runs Composer and goes on in a new PHP process), runs the setup script of the package as a child process, and writes `CODEMODE_RUNNER` and the runner's own lines to the env file. It keeps every other byte and the mode of the file; a second run changes nothing. workerd: `vendor/bin/codemode-workerd --install`, one line on bwrap, a new `CODEMODE_WORKERD_TOKEN` when the file has none (never printed; `--force` makes a new one), `--socket` for a unix socket under `storage/codemode`. `process` and `sandbox` run `return 1` and run their script only when that fails. `cloudflare` never deploys: it prints the deploy command and the env names.
-- New `codemode:start`. It runs the long-lived process of a runner in the foreground for a process supervisor; today only workerd has one. URL, token and `--timeout-ms` (from `limits.timeout_ms`) come from the config, so it works after `config:cache`. The token goes to the sidecar in its environment, never in its arguments. With ext-pcntl the sidecar takes the place of the artisan process (`pcntl_exec`), so a SIGKILL of the command leaves no sidecar and no workerd; without it, a shell stops the sidecar when PHP dies. It refuses a URL that is already served, `--bwrap` on a TCP URL, and a TCP URL with no token. bwrap stays off by default.
+- New `codemode:install {runner}`. It checks the runner package (it prints the `composer require` line, or, when stdin is a terminal, it asks, runs Composer and goes on in a new PHP process with `--no-interaction`), runs the setup script of the package as a child process, and writes `CODEMODE_RUNNER` and the runner's own lines to the env file. It keeps every other byte and the mode of the file; a second run changes nothing. workerd: `vendor/bin/codemode-workerd --install`, one line on bwrap, a new `CODEMODE_WORKERD_TOKEN` when the file has none (never printed; `--force` makes a new one), `--socket` for a unix socket under `storage/codemode`. `process` and `sandbox` run `return 1` and run their script only when that fails. `cloudflare` never deploys: it prints the deploy command and the env names.
+- New `codemode:start`. It runs the long-lived process of a runner in the foreground for a process supervisor; today only workerd has one. URL, token and `--timeout-ms` (from `limits.timeout_ms`) come from the config, so it works after `config:cache`. The token goes to the sidecar in its environment, never in its arguments. With ext-pcntl the sidecar takes the place of the artisan process (`pcntl_exec`), so a SIGKILL of the command leaves no sidecar and no workerd; without it, a shell stops the sidecar when PHP dies. It refuses a URL that is already served, `--bwrap` on a TCP URL, and a TCP URL with no token. bwrap stays off by default (changed later: see "After the bwrap default").
 - New manifest keys for a third-party runner package: `extra.laravel.codemode-install` and `extra.laravel.codemode-start`, driver name => a `vendor/bin` script of the same package.
-- New dependency: `illuminate/process`.
+- New dependencies: `illuminate/process`, and `vlucas/phpdotenv` (Laravel's env loader; `laravel/framework` requires it already).
+- After two independent checks, these faults were fixed:
+  - Without a terminal, `codemode:install` no longer runs Composer, and the new PHP process after Composer runs with `--no-interaction`. Before, a package that stayed missing started copies of the command without end.
+  - The env file is read with phpdotenv rules: a token line with only a comment is empty and gets a new token; a line inside a multi-line quoted value is not changed; a comment on a changed line and the spaces around `=` stay. The file is written to a new file and renamed over the old one (in place when a rename cannot keep the owner or replace the file).
+  - `codemode:start` gives the sidecar no name that the app's env file sets (a short list of names that the sidecar needs always stays), so the values of the app's `.env` do not reach it. It refuses a URL with a path or a scheme other than `http`, an empty or relative socket path, and a runner name with no block and no driver (exit 1). A lock file next to the socket (or under `storage/codemode` for TCP) stops a second `codemode:start` that starts at the same moment.
+  - Without ext-pcntl, the sidecar writes after the earlier lines of a stdout file, not over them.
+  - The bwrap lines of both commands name `codemode:install workerd --socket` when the URL is TCP. `--socket` writes the real path of the storage directory. `codemode:runners` names `php artisan codemode:start` when the workerd sidecar does not answer (an added line; the setup line of rule 14.32 stays).
 
 Runners, no contract change:
 
 - workerd runner: `vendor/bin/codemode-workerd --check --bwrap` runs `workerd --version` in the bwrap sandbox of `--bwrap` and says whether bwrap can run workerd on the host (`Sidecar::bwrapCheck()`).
+- workerd runner: workerd gets no open file of the sidecar's process: each fd above 2 goes to workerd as `/dev/null`. With `codemode:start`, the sidecar takes the place of the artisan process, and artisan can hold the artisan file and `storage/logs/laravel.log` open; before, workerd (also in bwrap) got them.
+- workerd runner: the sidecar runs the real path of the binary, so a relative `WORKERD_BIN` or `XDG_CACHE_HOME` also works in bwrap. The text for a missing or old workerd names the install for the user that runs the sidecar, `php artisan codemode:install workerd`, and the install dir.
+
+### After the chat-client trial
+
+A trial with chat-style clients on an app with 21 tools in code mode found three faults. The execute_code description had 15336 bytes, so tools/list grew from 4962 to 21229 bytes, and one client cut its tool list at about 20000 bytes and lost the last 5 tools. 2 of 23 programs read fields that a result with no declared shape did not have, and came back ok with null and no note. One small model returned whole tool results (30114 bytes in 5 of 6 programs) and then counted in its own context. No conformance case changes: what a program sees did not change. A hint never changes a value.
+
+SPEC.md wording:
+
+- 14.29, breaking: `description_bytes` is null by default. Then the budget is 6144 bytes when search_tools is listed (laravel/mcp) and 16384 bytes when it is not (laravel/ai). Before, both hosts had 16384. An earlier test with small models found that a 6 KB description cost less and did not score worse than a 16 KB one. laravel/ai keeps 16384, because without search_tools a tool that is listed by name only has no schema that the model can read. In laravel/mcp, search_tools gives the input schema of such a tool, but not its result type. `CODEMODE_DESCRIPTION_BYTES=16384`, or `'description_bytes' => 16384` in the published file, gives the old size to both hosts. Upgrade: an app that published `config/codemode.php` before this change has `env('CODEMODE_DESCRIPTION_BYTES', 16384)` and keeps 16384 in laravel/mcp. Change that line to `'description_bytes' => env('CODEMODE_DESCRIPTION_BYTES'),` to get 6144. On the demo routes the laravel/mcp description went from 11951 to 6108 bytes (corpus) and from 15391 to 6072 bytes (shop, admin). (D58)
+- 14.28, not breaking: the description has the line "Promise<unknown> means that the tool declares no result shape. Do not guess field names. If you do not know them, first return JSON.stringify(<result>).slice(0, 500)." when a signature returns `Promise<unknown>` (rule 14.33). A tool that is listed by name only does not count. A tool with an output schema already had a typed result, in laravel/mcp and in laravel/ai (laravel/mcp server tools and MCP client tools); new tests show it. (D58)
+- 14.27, not breaking: new hint "null result". A run that succeeded after a tool call that ran gets the shapes of the last tool results when the result is null, when the result holds null at its first level and no tool result holds null, or when a program with a top-level `return` returned no value. For a null result and for no value, there is no hint when a tool null can be the cause: a call returned null, or a tool result holds null as an array item or under a key that the source names. In the case of no value, the hint starts with `The program returned undefined.` and takes the place of the note `The program returned no value. End it with return <answer>.` (rule 14.25, not breaking). (D55, D56)
+- 14.27, not breaking: new hint "whole result". A run that succeeded gets `The result is the whole result of tools.<name> (<N> bytes).` (or `holds`, for an item or a value of the first level; `(<k> results, <N> bytes)` for k copies from one tool) and the advice to return only the needed fields, when that value is equal to a tool result and its JSON has more than 2048 bytes. Whole results of 3533 to 13111 bytes were the fault in the trial; results of 196 to 1702 bytes were answers. In the shop corpus (133 programs), one program gets it (`claude/shop/haiku/a/t07`, which returns the whole result of `get_coupon_report`, 3241 bytes), and no program gets the null-result hint. (D56)
+- 14.27, not breaking: the shape text describes nested arrays to 3 levels. Before, a tool result of 480 nested arrays gave an 18728-byte shape, and the 4096-byte rule left out the whole null-result hint. (D56)
+- 14.32, not breaking: the rule now says that `codemode/laravel` ships three commands (`codemode:runners`, `codemode:install`, `codemode:start`). The section "After the setup commands" left this sentence open. The rest of the rule is about `codemode:runners` and did not change. (D53)
+
+Laravel packages, no contract change:
+
+- `codemode/laravel`: `Description::defaultBytes()`, `Description::DEFAULT_BYTES` (16384), `Description::DEFAULT_BYTES_WITH_SEARCH` (6144) and `Description::UNKNOWN_LINE` are new. `Settings::$descriptionBytes` and the `$bytes` argument of `Description` are `?int`; null is the default of the host. `Config::DEFAULTS['description_bytes']` is null. `Hints::nullResult()`, `Hints::wholeResults()`, `Hints::WHOLE_RESULT_BYTES`, `Hints::RETURNED_UNDEFINED` and `Hints::MAX_SHAPE_LEVELS` are new; `Hints::forSuccess()` takes the `RunResult`, and `Hints::describe()` takes an optional level. `Envelope::success()` takes a third argument, `$replaceNote`. The protected `Host::successHint()` is now `Host::successNote()`, which returns the note and that flag.
+- `codemode/laravel-mcp`: the corpus test expects the whole-result note of `claude/shop/haiku/a/t07`.
+- After two independent checks, these faults were fixed:
+  - The null-result hint came for a program that read a field whose value in the tool result is null (`return order.coupon_code;`). Now a null of a tool result under a key that the source names stops the hint for a null result and for no value.
+  - A program with `return` that returned undefined got `The program returned no value. End it with return <answer>.` and then the hint. Now the hint starts with `The program returned undefined.` and takes the place of that note.
+  - The unknown-result line said "first return Object.keys() of the result". For a text or an array result, Object.keys() gives indexes. Now it says "first return JSON.stringify(<result>).slice(0, 500)".
+  - The whole-result hint added the bytes of two copies of one tool result under "the whole result". Now it says `the whole results of tools.<name> (2 results, <N> bytes)`.
+  - A very deep tool result made the shape text so long that the 4096-byte rule left out the whole null-result hint. Now nested arrays are described to 3 levels.
+  - The texts said that search_tools gives "the schemas" of a tool that is listed by name only. It gives the input schema only, not the result type. SPEC 14.29, the config comment and the READMEs now say this.
+
+### After the bwrap default
+
+The owner decided on 2026-12-13: bwrap of the workerd sidecar is on when it can run. Before, it was off by default and `codemode:start --bwrap` turned it on. No conformance case changes: what a program sees did not change.
+
+SPEC.md wording, not breaking:
+
+- 12.13: the workerd block has the key `bwrap` again, with a new meaning: the setting of `codemode:start` (`true`, `false` or `null`). The runner does not use it; the factory refuses another value (rule 14.6), so a value such as `1` makes the workerd runner `misconfigured`. `bwrap` is no longer in the list of removed keys. The Cloudflare block has no `bwrap` key.
+- 14.4: the published file reads `CODEMODE_WORKERD_BWRAP` for `runners.workerd.bwrap`.
+
+Laravel package (`codemode/laravel`):
+
+- `codemode:install workerd` runs `vendor/bin/codemode-workerd --check --bwrap`. bwrap can run: it writes `CODEMODE_WORKERD_BWRAP=true` and, when no URL is set, the unix socket URL under `storage/codemode` (bwrap needs a unix socket). bwrap cannot run and a person is at a terminal: it writes `CODEMODE_WORKERD_BWRAP=false`, gives the reason and exits 0. bwrap cannot run with no terminal or with `--no-interaction`: it writes no env line, gives the reason, names `--no-bwrap` and exits 1; a setting that says `true` becomes blank. New `--no-bwrap`: no check, and `CODEMODE_WORKERD_BWRAP=false`.
+- A URL that is set (a line of the env file, or a config value from outside the file) stays. A TCP URL keeps bwrap off: at a terminal the install goes on with bwrap off, with no terminal it fails. `--force` does not change the URL; `--socket` replaces it.
+- The install warns when the workerd block of a published config has no `bwrap` key: then `codemode:start` does not read the setting.
+- `codemode:start` obeys the setting. `true`: it runs the check and starts workerd in bwrap, or fails with the reason. `false`: it starts without bwrap and says so in one line. Not set: it tries bwrap; at a terminal it says why bwrap is off and starts without it; with no terminal or with `--no-interaction`, it fails unless `--no-bwrap` is given. New `--no-bwrap`; `--bwrap` and `--no-bwrap` override the setting for one start, and both together are an error (exit 2).
+- `codemode:runners` prints the bwrap setting of a workerd block (`bwrap setting: on`, `off`, `not set`, or `not read` when the block has no `bwrap` key). It is the setting, not the state of a running sidecar.
+
+Breaking for an existing deploy: a process supervisor that runs `codemode:start` with no `CODEMODE_WORKERD_BWRAP` line now fails (exit 1, and the supervisor restarts it again and again) when bwrap cannot be on: on a TCP URL (the old default URL), in a container that blocks user namespaces, or on a host with no bwrap. Before, the same deploy started without bwrap. Upgrade: before you deploy, as the user of the program, run `php artisan codemode:install workerd --socket` (a unix socket, and bwrap on when it can run) or `php artisan codemode:install workerd --no-bwrap` (bwrap off, the URL stays), or add `--no-bwrap` to the command of the program. Then restart the program. The README of `codemode/laravel` ("Upgrade of a deploy from before the bwrap default") has the steps.
+
+After two independent checks, these faults were fixed:
+
+- A URL from outside the env file (a process env var) that was equal to the default URL counted as not set: the install wrote a socket URL and `CODEMODE_WORKERD_BWRAP=true` that had no effect, and the next `codemode:start` failed. A `CODEMODE_WORKERD_BWRAP=false` from outside got `true` in the env file in the same way. Now a value from outside the env file wins, as in the env loader: a URL from outside is set (`--socket` cannot replace it); `false` from outside gives bwrap off with no check; `true` from outside fails the install when bwrap cannot run, also at a terminal; another value fails. The install says when a line that it writes differs from the value from outside.
+- A fault of workerd (not found, or too old, for example through `WORKERD_BIN`) in `--check --bwrap` was reported as "bwrap cannot run workerd on this host". At a terminal, the install then wrote `CODEMODE_WORKERD_BWRAP=false`. Now only the line `codemode-workerd: bwrap cannot run workerd on this host: ...` of the script is a bwrap reason. Another fault stops `codemode:install` and `codemode:start` with exit status 1 and the text of the fault, also at a terminal, and the setting does not change.
+- The terminal test of both commands counted `APP_ENV=testing` as a terminal. Now only stdin decides; the tests bind a command class with a fixed answer.
+- With an old published config (no `bwrap` key), `codemode:start` said that `CODEMODE_WORKERD_BWRAP` is not set and told you to set it. Now it names the missing key and the line to add.
+- With no terminal, `codemode:start` advised a plain `codemode:install workerd`, which also fails with no terminal. Now it names `codemode:install workerd --socket` for a TCP URL and for a socket directly in `/tmp`, and else only `--no-bwrap` and the setting. The install names `--socket` for a socket in `/tmp` too.
+- The text for a socket path that is too long showed the path without the base path (a console component cuts it). Now it gives the length and the full path on a plain line.
+- `codemode:start` said nothing about `--bwrap` or `--no-bwrap` for a runner that is not workerd. Now it says that they are for workerd only.
+- Two `codemode:start` runs at the same moment could both find no socket directory. The one whose `mkdir` lost said "Cannot create the directory" and not "already served" (seen once in the demo test of two starts). Now it checks the directory again after a failed `mkdir`.
+- The README lists all that workerd sees in bwrap, and says that workerd can read and write every file in the directory of the socket, so the socket needs a directory of its own. It also says that a value of `CODEMODE_WORKERD_BWRAP` other than `true` or `false` makes the runner `misconfigured`.
+
+Runners, no contract change:
+
+- workerd runner: `Sidecar::bwrapCheck()` gives the reason `bwrap runs only on Linux, and this host runs <OS>` on a host that is not Linux. `WorkerdRunnerFactory` accepts the key `bwrap`.
+
+### After the Cloudflare install trial
+
+On 2026-12-13 an install of the Cloudflare runner in a new Laravel app on the owner's account worked, and found these faults. No conformance case changes: what a program sees did not change. The loader protocol stays `loader-4/harness-4`, and the loader that is deployed now needs no redeploy.
+
+SPEC.md, not breaking:
+
+- 12.10: the runner does not retry a start that the daily cap refused (reason `capacity`, a message that starts with `The daily cap of `). Before, each refused run made 2 starts, and the day's count grew by 2. The PHP side reads the text that the deployed loader sends; it reads no new field.
+- 14.28: the memory of the limits line is the cap that the runner in use enforces. The workerd and Cloudflare runners cannot take `max_memory_bytes`: the line says 128 MB for them, not the 64 MB of the default config.
+- 14.32: `codemode:runners` does not run a block that is not the default runner and is not set up. It prints `not set up (php artisan codemode:install <driver>)`, makes no connect, and counts no fault. The rule says what set up means for each driver. Before, an app with only the Cloudflare runner exited 1: `codemode/runner-cloudflare` installs `codemode/runner-workerd`, and the check of the workerd block connected to `http://127.0.0.1:8787` (also the default port of `wrangler dev`), gave `unreachable` and named `codemode:start`. For a cloudflare fault the setup step names the Worker of the URL and the env file, never the bare deploy script.
+
+Laravel package (`codemode/laravel`):
+
+- `codemode:install cloudflare` with a URL and a token makes one `GET /health` with the token. It answers: the command gives the loader version and the day's count and cap, and writes `CODEMODE_RUNNER=cloudflare`. A refused token, another loader version, no token secret on the Worker, or no answer: exit 1 with the reason and the next step, and no `CODEMODE_RUNNER` line. Before, it said "The cloudflare runner has a URL and a token" and exited 0 also with a wrong token.
+- `codemode:install cloudflare` with no URL and no token offers the deploy at a terminal: it finds wrangler (`WRANGLER`, `PATH`, `node_modules/.bin`), needs 4.156 or later, reads the account (`CLOUDFLARE_ACCOUNT_ID`, else `wrangler whoami --json`: one account, a choice by name, or `wrangler login`), asks the Worker name (it must start with `codemode-`) and the daily cap, says what the deploy does, and deploys after a yes (default no). Then it checks the Worker as above. With no terminal or with `--no-interaction` it never deploys: it prints the full command and the next step and exits 0, as before. It never prints the account ID, the URL or the token. Before, the install took three steps (install, deploy by hand, install again).
+- `codemode:install sandbox` without the package says that `codemode/runner-sandbox` is not released yet, names the released runners and exits 1. It does not run Composer. `codemode:runners` shows the block as `not installed (codemode/runner-sandbox is not released yet)`. With the package installed it works as before.
+- The execute_code description: see rule 14.28 above.
+- `codemode:install cloudflare` with a cached config checks the URL and the token of the env file when they differ from the cached config, and says that the app reads them only after `php artisan config:cache`. Before, after a deploy or a new token, it checked the old cached token, gave "refuses the token" and a step that made a new token again; with a cached config that had no URL, it offered a deploy although the env file had the Worker.
+- After a failed deploy script, `codemode:install cloudflare` says that the output of the script tells what changed. Before, it said "Nothing was written to the env file" also after the script had put a new token.
+- A Worker with no `RUNNER_TOKEN` (HTTP 503): `codemode:runners` and `codemode:install cloudflare` name a deploy that makes a new token, not `--keep-token` (a code-only deploy sets no token).
+- The comments of the published config name `php artisan codemode:install cloudflare`, not the bare deploy script, and say that `codemode/runner-sandbox` is not released yet.
+
+Runners, no contract change:
+
+- Cloudflare runner, `bin/codemode-cloudflare-deploy`:
+  - It writes `CODEMODE_CLOUDFLARE_WORKER=<name>` to the env file. With no `--name` it takes that line, else the name in `CODEMODE_CLOUDFLARE_URL`, else `codemode-runner`. Before, a redeploy that forgot `--name` went to `codemode-runner`.
+  - Before a deploy, when the env file does not hold the URL and the token of this name, it asks wrangler whether a Worker of this name is on the account. If it is, it stops (exit 2) and names `--name` and the new `--replace`. This applies to `--keep-token` too, because a code-only deploy sets the code and the cap of that Worker. Before, the default name wrote over a Worker of another app and rotated its token.
+  - When the env file holds a Worker of this name on another workers.dev subdomain (another account), it stops before the new token (exit 2) and names `CLOUDFLARE_ACCOUNT_ID` and `--replace`. The check comes after the deploy, because the script cannot see the subdomain of an account before it: the code and the cap of that Worker are deployed, its token does not change.
+  - Before a deploy that makes a new token, it checks that it can write the env file; if it cannot, it stops (exit 1) and changes nothing on the account. If the write fails after the secret is put, it says that the Worker has a new token, that each app server gets HTTP 401, and gives the command that makes a new token again. Before, a read-only env file lost the new token, and the message did not say that the token had changed.
+  - With no `--daily-cap`, a redeploy keeps the cap that the Worker has now (`GET /health` with the token of the env file); `--keep-token` stops (exit 2) when it cannot read it. It prints the cap as a number. Before, `--keep-token` set the cap back to 1000 and printed no number.
+  - An option with no value gives `<option> needs a value` (exit 2), not a bash error.
+  - `WRANGLER` can be a command with arguments (`npx wrangler`), split at spaces, with no eval. A command that is not found gives a clear error.
+  - It keeps the owner, the group and the mode of an existing env file (a new file gets 600), and replaces its lines in place. For a symlinked env file it writes the target, and the link stays. When a rename cannot keep the owner and the group, or the folder is read-only, it writes the file in place, as `EnvFile` of `codemode/laravel` does. Before, it changed 644 to 600, and a web server of another user could not read the file.
+  - It deploys from a copy in a temp folder that it removes, also after a fault: wrangler writes nothing in `vendor`.
+  - A failed deploy starts with one short line: what failed, and what to check (`wrangler whoami`, `wrangler login`, the Workers Paid plan, the workers.dev subdomain). The wrangler output has no account ID and no workers.dev subdomain.
+  - After a new token it says to run `config:cache` again and to give each app server the new token line.
+- Cloudflare runner: the fault texts name `vendor/bin/codemode-cloudflare-deploy --keep-token --name <the Worker of the URL>`, never the bare script. For a Worker with no `RUNNER_TOKEN` (HTTP 503) they name the deploy with a new token, with no `--keep-token`. `CloudflareRunner::check()` (one `GET /health`), `CloudflareRunner::workerName()` and `CloudflareRunner::tokenCommand()` are new.
+- workerd runner: `WorkerdRunner` takes an optional `tokenCommand`: the command in the 503 fault text (no `RUNNER_TOKEN`). With none, the text names the update command, as before.
+- workerd runner: `StartFault::retryable()` is false for a refusal of the daily cap (`StartFault::DAILY_CAP_TEXT`).
+
+### After the outside review of 2026-12-13: settings and versions
+
+An outside code review found these faults on 2026-12-13. No conformance case changes: what a program sees did not change.
+
+SPEC.md:
+
+- D50, D71, breaking for a host and a runner factory. 14.6, 14.8, 12.13: a boolean setting takes `true`, `false`, the integers `1` and `0`, and the strings `"1"`, `"0"`, `"true"` and `"false"`. `0`, `"0"` and `"false"` are off. Laravel's `env()` gives the string `"0"` for the line `CODEMODE_ENABLED=0`: before, that value was on for `Runner::enabled()`, execute_code stayed listed, and each run gave `misconfigured`. An operator who wrote `0` to turn code mode off got a broken tool. Now `CODEMODE_ENABLED=0` turns code mode off. This applies to `enabled`, `hints`, `fixes.null_as_absent`, and `keep_connection` and `bwrap` of the workerd and Cloudflare blocks. Any other value (`yes`, `on`, `""` given to a factory, `2`) stays `misconfigured`, with the same text as before. `bwrap` keeps `null` as not set. This replaces the line of "After the bwrap default" that `1` and `0` make the workerd runner `misconfigured`.
+- D01, D62, D63, not breaking. 2.2, 15.2, 15.4, 15.5, 15.6: the owner decided on 2026-12-13 that the first release of each package is 0.1.0, for contract 1 (the contract version stays 1). A package requires `codemode/codemode: ^0.1`, not `^1.0`. A package name can still change before v1.0.0; after v1.0.0 no package is renamed. The sandbox image tag is `codemode-sandbox:0.1`, not `codemode-sandbox:1.0`. `codemode/runner-sandbox` is not in the first release. This replaces `^1.0` in the line of D01 and "Tags v1.0.0" in the line of D63.
+
+Core package (`codemode/codemode`):
+
+- `CodeMode\BooleanSetting::tryFrom(mixed $value): ?bool` is new. It gives `true` or `false` for the values of rule 14.6, and `null` for each other value. A host and a runner factory use it, so that each reads a boolean setting the same way.
+
+Laravel package (`codemode/laravel`):
+
+- `Settings` and `RunnerManager::enabled()` read `enabled`, `hints` and `fixes.null_as_absent` with `BooleanSetting`.
+- The default `image` of the sandbox block is `codemode-sandbox:0.1`.
+- The comments of the published config say that `0` turns code mode off, and that `1` and `0` are good values of `CODEMODE_WORKERD_BWRAP`.
+
+laravel/ai package (`codemode/laravel-ai`):
+
+- `CodeMode` keeps a `WeakReference` to the agent of each execute_code call in flight, not the agent. When an `InvokingTool` listener that runs after the one of this package throws, `handle()` does not run and its entry stays. Before, that entry kept the agent alive for the life of the tool object, and the map grew with each such call. Now the entry does not keep the agent alive, `invokedBy()` removes the dead entries, and the map holds at most `CodeMode::MAX_IN_FLIGHT` (100) entries.
+
+Runners, no contract change:
+
+- workerd and Cloudflare runners: the factory reads `keep_connection` and `bwrap` with `BooleanSetting`.
+- Sandbox runner: `Image::TAG` is `codemode-sandbox:0.1`. Its tests read the engine version from `EngineChecksums::VERSION`. A test that needs the image skips when the image is not there or is old (another `codemode.protocol` label or `codemode.version`); `SANDBOX_REQUIRE_IMAGE=1` makes it fail instead. The suite never builds or pulls the image.
+
+### After the fresh-app checks of the install (2026-12-13)
+
+Two installs in a new Laravel app (the process runner with the engine from a local server, and the Cloudflare runner with a fake wrangler) found these faults. No conformance case changes: what a program sees did not change.
+
+SPEC.md, not breaking:
+
+- 14.32: for a cloudflare fault, `codemode:runners` names a deploy only for a fault that a deploy fixes (another loader version, the daily cap, no token secret, a refused token). A `max_memory_bytes` above the cap, a block that is not valid and a refusal of the platform name their own fix. Before, every `misconfigured` and `capacity` fault named a deploy with `--keep-token`.
+
+Laravel package (`codemode/laravel`):
+
+- `codemode:install process` always runs `vendor/bin/codemode-engine-install`. The script downloads nothing when the engine of this version is in place, so an upgrade replaces an older engine. Then it runs `return 1` on the engine and writes `CODEMODE_RUNNER=process` only when that works. Before, it ran `return 1` first and skipped the script when an engine ran, also an engine of an older version.
+- `codemode:install process -- --to=<path>` writes `CODEMODE_PROCESS_BINARY=<absolute path>` (a relative path is taken from the app root) and says so. Before, it wrote only `CODEMODE_RUNNER=process`, exited 0, and the runner looked for the engine in `vendor`. With `CODEMODE_PROCESS_BINARY` set and no `--to`, it runs no script and does not change that file; it checks it with `return 1`.
+- `codemode:install process` says that each deploy must run `php artisan codemode:install process --no-interaction` after `composer install`: the engine is in `vendor/`.
+- After a failed engine script, the form `-- --from=<path>` comes only when no arguments were given and the script names `--from`. Before, it came after each failure.
+- `codemode:install cloudflare` with no URL and no token, with no terminal or with `--no-interaction`, exits 1 with the deploy steps. Before, it exited 0, and a deploy script could not tell "installed" from "not deployed".
+- The guided deploy asks wrangler whether a Worker of the name is on the account before the confirm. If one is, it says so in plain words and asks for another name. Before, the deploy script refused the name with `--name` and `--replace` in its text. The Worker name and the daily cap show their default as a placeholder: an empty answer takes it, and typed text is the whole value. Before, the default was prefilled, and typed text went after it (`codemode-runnercodemode-shop`, `1000100`). The summary shows the first 6 characters of the account ID, not the account name, which on a personal account is the login email.
+- The version fault of `codemode:install cloudflare` says its sentence once.
+- When the URL names no Worker, the fault lines take the name of `CODEMODE_CLOUDFLARE_WORKER` of the env file. Before, they said `NAME`.
+
+Runners, no contract change:
+
+- process runner: the key `binary` must be an absolute path. A path that is not absolute gives `RunnerUnavailable(misconfigured)` in `ProcessRunnerFactory::make()` and in `ProcessRunner::run()`. Before, a relative path was taken from the working directory: it worked in artisan (the app root) and failed on the web (`public/`).
+- process runner: an engine file that is not executable gives `misconfigured` with `chmod 755 <path>` and the install command. Before, it gave `not_installed` with "no engine at <path>". The `not_installed` text names `php artisan codemode:install process --no-interaction`, and for an engine in `vendor/` it says to run the install after each `composer install`.
+- process runner: the 404 text of the release names what the local build needs (cargo, gcc, zig, `rustup target add <cpu>-unknown-linux-musl`). The 404 text of a `--url` base says that the base holds the asset file directly, not the root of the releases.
+- Cloudflare runner, `bin/codemode-cloudflare-deploy`: the wrangler output that it prints after a fault has no account data. After an auth error wrangler prints the login email, a table of the accounts (name and ID) and the token scopes; the script drops the table, the scopes and the list of accounts, and replaces each account ID, email address and workers.dev host. It runs wrangler with `WRANGLER_HIDE_BANNER=true`, `FORCE_COLOR=0` and `NO_COLOR=1`. Before, it replaced only the ID of `CLOUDFLARE_ACCOUNT_ID` and the `https://` workers.dev URLs. Each failure of a wrangler call ends with the hint too; before, the failure of the check for a Worker of the name ended with the wrangler log.
+- Cloudflare runner: the `max_memory_bytes` fault names the setting to lower and says that a deploy does not change the cap. The empty `.wrangler` folders of the source tree are removed.
+
+### After the review of the two tracks of 2026-12-13
+
+A review of the settings work and the install work together found these faults. No conformance case changes: what a program sees did not change.
+
+SPEC.md, not breaking:
+
+- 14.6: the commands `codemode:start`, `codemode:install` and `codemode:runners` also read the `bwrap` setting with `BooleanSetting`. Before, the factory took `CODEMODE_WORKERD_BWRAP=1` and `0`, but `codemode:start` refused them, `codemode:install workerd` refused them from outside the env file, and `codemode:runners` printed no bwrap line for them.
+- 12.13: the Cloudflare block has the key `worker` (`CODEMODE_CLOUDFLARE_WORKER`, `null` for not set). The runner puts it in the deploy command of a fault text when the URL names no Worker. Before, that command said `NAME`. A value that is not a Worker name of the deploy script is `misconfigured` (rule 14.6).
+- 14.32, 15.5: for the process runner, the setup step of `codemode:runners` is `php artisan codemode:install process`, which runs the script; the cause line still shows the fault message, which names the script. Before, 15.5 said that `codemode:runners` names the script.
+
+Laravel package (`codemode/laravel`):
+
+- `codemode:start` takes the bwrap settings `1`, `"1"` and `"true"` as on, and `0`, `"0"` and `"false"` as off. `codemode:runners` shows them as `on` and `off`.
+- `codemode:install workerd` takes `1` and `0` from outside the env file. It compares an outside value with the line it writes by value, so `1` and `true` give no warning. With no terminal, when bwrap cannot run, it keeps a line that says `0`, as it keeps `false`. Before, it blanked that line.
+- `codemode:install process` with `CODEMODE_PROCESS_BINARY` set and script arguments (`-- --from=<path>`, `-- --url=<base>`) runs the script with them and `--to=<that path>`. Before, it dropped the arguments, ran no script and exited 0, so the old engine stayed. With no arguments it still only checks that engine.
+- `codemode:install sandbox` runs `return 1` after it builds the image, and writes `CODEMODE_RUNNER=sandbox` only when that works. When it does not, it exits 1 and names the image of the block. Before, it wrote the line also when the block named another image (for example `codemode-sandbox:1.0` of an old env file).
+- The published config has `'worker' => env('CODEMODE_CLOUDFLARE_WORKER')` in the cloudflare block.
+
+Runners, no contract change:
+
+- Cloudflare runner: `CloudflareRunner` takes `worker` (the Worker name), and the factory reads the key `worker`.
+- Sandbox runner: with a shared sandbox user, the replay bridge gives the input file of each round its own name. Before, each round used one name, and an exec that was stopped could remove the input of the next round late (the next round then gave `lost`, exit code 2). In the suite, `ReplayTest` failed in about half of the full runs.
+
+### After the sandbox release decision (2026-12-13)
+
+The owner decided on 2026-12-13 that `codemode/runner-sandbox` is in the first release (0.1.0). No conformance case changes: what a program sees did not change.
+
+SPEC.md, not breaking:
+
+- D63. 15.4: `codemode/runner-sandbox` is in the first release. This replaces the sentence "`codemode/runner-sandbox` is not in the first release" in "After the outside review of 2026-12-13: settings and versions".
+- D63. 15.5: the row of `codemode-sandbox-image` said that the script pulls an image that the release publishes, and that `--build` needs the musl target and zig. Both were wrong. No image is published, and `--build` is the only mode. It needs the installed static musl engine of `codemode/runner-process` and docker or podman.
+
+Laravel package (`codemode/laravel`):
+
+- `DriverRegistry::UNRELEASED`, `DriverRegistry::unreleased()` and `DriverRegistry::released()` are removed. `codemode:install sandbox` without the package gives the `composer require` line, and at a terminal offers to run Composer, as for each other runner. `codemode:runners` shows `not installed (composer require codemode/runner-sandbox)`. This replaces the line on `codemode:install sandbox` without the package in "After the Cloudflare install trial".
+- `codemode:install sandbox`, when the runner does not work: it first checks that docker or podman is in `PATH`. When it is not, the command exits 1, runs no script and writes nothing; it names the other provider when only that one is in `PATH`. Then it runs `vendor/bin/codemode-engine-install` of `codemode/runner-process` with no arguments, then the image script. When the engine script fails, it exits 1 and names `php artisan codemode:install process`. Before, it ran only the image script, which failed in a new app: Composer installs no engine.
+- `codemode:runners` names `php artisan codemode:install sandbox` as the setup step of the sandbox runner (rule 15.5). Before, it named the bare image script, which exits 1 without `--build`.
+- The comment of the sandbox block in the published config gives `composer require codemode/runner-sandbox` and `php artisan codemode:install sandbox`. `composer.json` suggests `codemode/runner-sandbox`.
+- `codemode:install sandbox` uses only the provider of the sandbox block (`CODEMODE_SANDBOX_PROVIDER`). A `--provider=` after `--` with another value stops the command before any script: it exits 1, names `CODEMODE_SANDBOX_PROVIDER` and writes nothing. Before, the command built the image with the provider of the argument and checked the runner with the provider of the block. On a host with only podman this gave a wrong cause. On a host with both, it wrote `CODEMODE_RUNNER=sandbox` for a runner that uses docker. Arguments after `--` with no `--provider=` now get the provider of the block; before, the image script built with docker.
+- `codemode:install sandbox` names `CODEMODE_SANDBOX_IMAGE` after a failed check only when the block names another image than `codemode-sandbox:0.1`.
+
+Runners, no contract change:
+
+- Sandbox runner: before the first run, `Image::check()` reads the label `codemode.engine.sha256` of the image. When the label is missing or is not the pinned SHA-256 of a static musl engine of this version, each run gets `misconfigured` with the rebuild command. An engine patch release keeps the tag `codemode-sandbox:0.1`, so the protocol label alone does not stop an image of the old engine.
+- Sandbox runner: a test that needs the image now also skips when the label `codemode.engine.sha256` is not a pinned engine. This replaces the skip rule (protocol label or `codemode.version`) in "After the outside review of 2026-12-13: settings and versions".
+- Sandbox runner: each container starts with `--entrypoint ""`. The image check reads only the labels, so an image with the correct labels and another `ENTRYPOINT` passed it, and the `ENTRYPOINT` ran before the command of the runner. Now only the command of the runner runs. The check still does not verify the engine file in the image.
+- Sandbox runner: with no engine, `codemode-sandbox-image` names `php artisan codemode:install sandbox`, which installs the engine and builds the image. Before, it named `php artisan codemode:install process`, which writes `CODEMODE_RUNNER=process`.
+
+### After the first runs on GitHub and the real Cloudflare deploy (2026-12-13)
+
+No contract change and no conformance case change.
+
+- `codemode/interpreter`: a match no longer stops on a JIT warning of PCRE. PCRE cannot compile a pattern with some thousand groups with its JIT: PHP gives a warning and matches without JIT. The handler of a run threw on the warning, so the run ended with `unsupported`. PCRE 10.47 gives the warning for each such pattern. The result is now the result of the match, or the `limit` of the frame memory cap.
+- `codemode/interpreter`, tests only: the child PHP process of the attack tests loads `mbstring`, `ctype` and `intl` when they are shared modules. It starts with no ini file, so on such a PHP build it had no `mbstring`.
+- `codemode/laravel`: `codemode:install cloudflare` checks the Worker again for up to 30 seconds after its own deploy, also when the Worker says that it has no token or refuses the token. A new token secret takes some seconds to work. Before, the first check could fail with "no `RUNNER_TOKEN`", the command named a second deploy and did not write `CODEMODE_RUNNER`. When the token still does not work after 30 seconds, the command says to run it again and names no deploy. With no deploy in the same run, the text for a refused or missing token first says to run the command again if the deploy was in the last minute.
+- `codemode/laravel`: `codemode:install cloudflare` warns when the count of the day is at the daily cap, and gives the command that raises the cap.
+- `codemode/runner-cloudflare`: the deploy script removes color codes from the wrangler output that it shows after a fault, drops the line with the path of the wrangler credentials, and writes `~` for the home folder. The path of the home folder holds the user name of the machine.
+- `codemode/laravel-mcp`: `composer.json` suggests `codemode/runner-sandbox`.
 
 ## Version 0
 
